@@ -8,7 +8,7 @@ Tool-specific rules stay in that tool's module.
 """
 import importlib
 
-NAMES = ('jev', 'vela', 'mineru', 'oxr')
+NAMES = ('jev', 'vela', 'mineru', 'oxr', 'gemini')
 
 
 class ToolError(Exception):

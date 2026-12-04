@@ -117,11 +117,46 @@ class RouteTestCase(unittest.TestCase):
         return json.loads(self.cache_file.read_text(encoding='utf-8'))
 
     def local_table_path(self):
-        os.environ['AGENTS_DATA_ROOT'] = str(self.root / 'data')
-        return self.root / 'data' / 'local' / 'api-routes.tsv'
+        os.environ['AGENTS_LOCAL_ROOT'] = str(self.root / 'local')
+        return self.root / 'local' / 'api-routes.tsv'
 
 
 class RouteRegistryTests(RouteTestCase):
+    def test_cache_ttl_is_300_seconds(self):
+        self.assertEqual(routes.CACHE_TTL, 300)
+
+    def test_data_root_local_table_is_ignored_when_local_root_unset(self):
+        data_root = self.root / 'data'
+        self.put(data_root / 'local' / 'api-routes.tsv', LOCAL_TABLE)
+        self.put(data_root / 'private' / 'credentials.env', 'CPA_KEY=placeholder\n')
+        os.environ['AGENTS_DATA_ROOT'] = str(data_root)
+        fake = self.fake_remote(result=(COMMIT, REMOTE_TABLE))
+        rows, note = routes.route_rows(self.script_dir)
+        self.assertEqual(fake.calls, [routes.ROUTES_PATH])
+        self.assertEqual(rows[0][NOTE_COLUMN], 'from remote')
+        self.assertTrue(note.startswith('route registry from agents-local@abc1234'))
+        self.assertEqual(routes.credentials_file(str(self.root / 'plugin')),
+                         str(data_root / 'private' / 'credentials.env'))
+
+    def test_references_local_table_is_ignored_when_local_root_unset(self):
+        skill_dir = Path(self.script_dir).parent
+        self.put(skill_dir / 'references' / 'local' / 'api-routes.tsv', LOCAL_TABLE)
+        fake = self.fake_remote(result=(COMMIT, REMOTE_TABLE))
+        rows, _ = routes.route_rows(self.script_dir)
+        self.assertEqual(fake.calls, [routes.ROUTES_PATH])
+        self.assertEqual(rows[0][NOTE_COLUMN], 'from remote')
+
+    def test_missing_file_under_explicit_local_root_raises_without_fallback(self):
+        local_dir = self.root / 'local'
+        local_dir.mkdir()
+        os.environ['AGENTS_LOCAL_ROOT'] = str(local_dir)
+        self.put_cache(CACHED_TABLE, COMMIT, age_seconds=60)
+        fake = self.fake_remote(result=(OLD_COMMIT, REMOTE_TABLE))
+        with self.assertRaises(RuntimeError) as caught:
+            routes.route_rows(self.script_dir)
+        self.assertIn('missing', str(caught.exception))
+        self.assertEqual(fake.calls, [])
+
     def test_local_table_gives_no_note(self):
         self.put(self.local_table_path(), LOCAL_TABLE)
         fake = self.fake_remote(result=(COMMIT, REMOTE_TABLE))

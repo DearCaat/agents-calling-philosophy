@@ -6,6 +6,7 @@ CPA 在 8317 上提供工具网关，路径为 `/tool/<名字>/...`。客户端�
 - `vela`：判定，接受对象 state 与 span 题（抽取式标注）。
 - `mineru`：文档解析（MinerU 4.1.2 任务接口：JSON 提交、PUT 上传、轮询、下载 zip）。
 - `oxr`：文档解析（OXR 解析器，每个文件一次同步请求，返回 Markdown 与 JSON）。
+- `gemini`：Gemini Web 会话（`/tool/gemini`，通过子进程委派给 `cpa-gemini` 执行单轮或批量轮次）。
 
 工具列表、接口和模型 id 以服务端为准，这里不写死：
 
@@ -41,7 +42,7 @@ tool-call.py mineru --file paper.pdf --out results.jsonl --out-dir ./parsed
 
 重试规则：429 与 503 `model_warming` 按 `Retry-After` 退避后重试；其他状态（包括 502、504）与超时不重放，记为失败，因为服务端可能仍在处理。
 
-路由与凭据：`--api` 默认 `tool`，从本机清单 `local/api-routes.tsv` 解析；本机没有时从 `agents-local` 现取并缓存（见 SKILL.md §3）。凭据只按清单引用，任何输出（包括错误信息）都不含凭据值。
+路由与凭据：`--api` 默认 `tool`，默认从云端 `agents-local` 现取 `local/api-routes.tsv` 并缓存 5 分钟（300 秒）；仅在显式设置非空 `AGENTS_LOCAL_ROOT` 时才改读本机覆盖清单（见 SKILL.md §3）。凭据只按清单引用，任何输出（包括错误信息）都不含凭据值。
 
 ## jev
 
@@ -98,3 +99,11 @@ tool-call.py mineru --file paper.pdf --out results.jsonl --out-dir ./parsed
 - 错误：HTTP 200 而 `code` 不为 0 的（如 1133，参数错误）记为失败，`code` 与 `message` 原样记录。`503` 且 `code` 为 `model_warming` 按 `Retry-After` 重试；502、504 与超时不重放。
 - 输出 JSONL 每行记录：`id`、`ok`、`status`（HTTP 状态）、`code`、`message`、`pages`（`metadata.page_num`）、`processing_time_ms`、`markdown_file`、`json_file`、`attempts`、`latency_s`、`error`。
 - 默认 `-j 1`，`--timeout` 默认 3600 秒（单次请求）。吞吐有限；服务端一次只处理一个文件，`-j` 大于 1 时请求在 CPA 排队，超过 30 秒返回 429 后重试，速度不会更快。
+
+## gemini
+
+- 入口：`/tool/gemini/...`。`--schema`、`--list-models`、`--health`（请求 `GET /tool/gemini/healthz`）走 `tool-call.py` 只读请求；执行对话轮次时通过子进程委派给 `cpa-gemini`（不重复实现 HTTP 客户端），通过 `--cpa-url` 传入网关地址，bearer 凭据仅经子进程环境变量（`--token-env`）传递，不出现在命令行参数中。
+- 调用方式：单轮可用 `--prompt TEXT`（或 `--prompt -` 读标准输入）配合 `--out`；批量可用 `--in FILE` JSONL（每行 `{"id", "prompt"|"text", "model"?, "mode"?, "effort"?, "resume"?, "attach"?, "on_confirm"?, "title"?}`）。`--prompt` 与 `--in` 不能同时使用。
+- 常用选项：`--model`（默认 `gemini4-h`）、`--mode`（`ask` 或 `task`，默认 `ask`）、`--effort`、`--resume`、`--attach PATH`（可重复）、`--on-confirm`（`fail` / `approve` / `always_allow`，默认 `fail`）、`--title`、`--cpa-gemini-bin PATH`（覆盖 `CPA_GEMINI_BIN` / `PATH`）。
+- 需确认（`confirmation_required`）在 `--on-confirm fail` 时由 `cpa-gemini` 返回非零退出码，`tool-call.py` 将该条记为 `ok: false` 并保留 `session_id`、`request_id`、`confirmation` 等字段。
+- 默认 `-j 1`，`--timeout` 默认 600 秒。
