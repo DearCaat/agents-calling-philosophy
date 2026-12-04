@@ -32,12 +32,12 @@ python3 "$SKILL/scripts/tool-call.py" jev --in items.jsonl --out results.jsonl -
 
 ## 3. 路由与凭据
 
-- 两个调用客户端的本地清单目录取 `AGENTS_LOCAL_ROOT`。未设时为数据根下的 `local/`。数据根依次取 `AGENTS_DATA_ROOT`、`CLAUDE_PLUGIN_DATA`、`PLUGIN_DATA`、`GROK_PLUGIN_DATA` 中第一个非空值。都未设时，清单目录为插件内 `references/local/`。
-- 路由表：清单目录下的 `api-routes.tsv`；本机没有这份时，客户端从私有仓库 `agents-local` 现取（同 `agents_ask` 的认证，先 SSH 后 https），缓存一小时，在 stderr 写明取自哪个提交或缓存；远端取不到，或取回的表没有数据行、有缺列的行时，用上一份可用缓存并写明。本地表存在（含断开的软链接）但读不了、没有数据行或有缺列的行时直接报错，不换用远端。只装插件的机器不用另放清单。`llm-call.py --api` 按 api_id 查，必须恰好一行；base_url 为 `-`、认证不是 bearer、或状态为 unavailable 的行直接拒绝。
+- **云端真源优先**：两个调用客户端的路由表与 `agents-query.py resolve` 默认始终以私有仓库 `DearCaat/agents-local` `origin/main` 为真源（同 `agents_ask` 的认证，先 SSH 后 https），各自缓存 **5 分钟（300 秒）**（`$AGENTS_CACHE_DIR` 或 `~/.cache/agents/` 下的 `api-routes.json`、`targets.json`），在 stderr 写明来源或缓存；远端不可用或返回无效表时，回退上一份可用缓存并标注 `STALE cache`（无有效缓存则报错）。只装插件的机器不用放本地清单。
+- **显式本地覆盖与数据根分工**：仅当设置非空 `AGENTS_LOCAL_ROOT` 时才读取 `<AGENTS_LOCAL_ROOT>/api-routes.tsv`（及 `resolve` 默认读 `<AGENTS_LOCAL_ROOT>/targets.json`），且严格校验不回退远端（文件缺失、断链、不可读或表不合法直接报错）。数据根（`AGENTS_DATA_ROOT`、`CLAUDE_PLUGIN_DATA`、`PLUGIN_DATA`、`GROK_PLUGIN_DATA` 中首个非空值）**仅**提供 `private/credentials.env` 与 Git 认证（`.git/config` 的 `core.sshCommand`），不再作为默认路由/清单覆盖（仅 `resolve --source local` 或 `check-drift.py` 默认目录定位时按 `AGENTS_LOCAL_ROOT` -> 数据根 `local/` -> `references/local/` 解析）。`llm-call.py --api` 按 api_id 查，必须恰好一行；base_url 为 `-`、认证不是 bearer、或状态为 unavailable 的行直接拒绝。
 - 凭据变量名写在 `api-routes.tsv` 的 `credential_ref` 列。`llm-call.py` 先取同名环境变量，再从凭据文件按 `NAME=value` 读；`tool-call.py` 另认 `env:`、`file:` 前缀。
 - 凭据文件：`AGENTS_CREDENTIALS_FILE`；未设时为数据根下的 `private/credentials.env`；没有数据根时为 `~/.config/agents/credentials.env`（只有旧默认位置插件目录下 `private/credentials.env` 的安装照旧用它，升级前把它移到新位置）。凭据是各机器唯一必须本地放的东西。
 - 凭据值不进 prompt、文档、回显或仓库。
-- **冷热更新与版本核对**：插件更新后，长会话中 MCP 进程、`SKILL.md` front matter 描述与按版本目录固定的技能快照均属冷生效，需重载插件或重开会话；客户端脚本在同一目录下修改时下次子进程即生效，未设本地覆盖表时远端路由缓存（`~/.cache/agents/api-routes.json`）1 小时内沿用旧值（删除可立即刷新）。核对实际版本见 `README.md`「改动何时生效」，路由表提交号看客户端 stderr 输出。
+- **冷热更新与版本核对**：插件更新后，长会话中 MCP 进程、`SKILL.md` front matter 描述与按版本目录固定的技能快照均属冷生效，需重载插件或重开会话；客户端脚本在同一目录下修改时下次子进程即生效，未设 `AGENTS_LOCAL_ROOT` 时远端缓存（`~/.cache/agents/{api-routes.json,targets.json}`）5 分钟（300 秒）内沿用旧值（`resolve` 可加 `--refresh`，或删除缓存文件立即刷新）。核对实际版本见 `README.md`「改动何时生效」，路由表提交号看客户端 stderr 输出。
 
 ## 4. 指针
 

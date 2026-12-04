@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -22,6 +23,8 @@ AGENTS_QUERY = HERE / "agents-query.py"
 CHECK_DRIFT = HERE / "check-drift.py"
 TEST_KEY = "unit-test-gateway-secret"
 COMMIT = "1234567" + "a" * 33
+COMMIT_2 = "89abcde" + "b" * 33
+COMMIT_3 = "fedcba9" + "c" * 33
 
 
 def _load(name, path):
@@ -225,6 +228,7 @@ class ResolveAndShowTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.local = self.root / "local"
         self.local.mkdir()
+        self.cache_dir = self.root / "cache"
         self.server, self.thread, self.mock = start_mock_gateway()
         self.origin = f"http://127.0.0.1:{self.server.server_address[1]}"
         (self.local / "api-routes.tsv").write_text(make_routes_tsv(self.origin), encoding="utf-8")
@@ -233,6 +237,7 @@ class ResolveAndShowTests(unittest.TestCase):
             os.environ,
             {
                 "AGENTS_LOCAL_ROOT": str(self.local),
+                "AGENTS_CACHE_DIR": str(self.cache_dir),
                 "TEST_GATEWAY_TOKEN": TEST_KEY,
                 "HTTP_PROXY": "http://127.0.0.1:9",
                 "HTTPS_PROXY": "http://127.0.0.1:9",
@@ -290,9 +295,119 @@ class ResolveAndShowTests(unittest.TestCase):
         self.assertNotIn("auth_scheme", res)
         self.assertEqual(res["route_state"], "unavailable")
 
-    def test_resolve_remote_and_auto(self):
+    def test_resolve_cloud_default_caches_300s_and_ignores_data_root_local(self):
+        data_root = self.root / "data"
+        (data_root / "local").mkdir(parents=True)
+        (data_root / "private").mkdir(parents=True)
+        (data_root / "local" / "targets.json").write_text(
+            json.dumps({"schema_version": 1, "targets": []}), encoding="utf-8"
+        )
+        (data_root / "local" / "api-routes.tsv").write_text(make_routes_tsv("http://127.0.0.1:1"), encoding="utf-8")
+        (data_root / "private" / "credentials.env").write_text(f"TEST_GATEWAY_TOKEN={TEST_KEY}\n", encoding="utf-8")
+
         remote_targets = json.dumps(make_targets_json())
         remote_routes = make_routes_tsv(self.origin)
+        clean_env = {"AGENTS_DATA_ROOT": str(data_root)}
+
+        with mock.patch.dict(os.environ, clean_env):
+            os.environ.pop("AGENTS_LOCAL_ROOT", None)
+            os.environ.pop("TEST_GATEWAY_TOKEN", None)
+            with mock.patch.object(
+                agents_query,
+                "read_tables",
+                return_value=(COMMIT, {"local/targets.json": remote_targets, "local/api-routes.tsv": remote_routes}),
+            ) as rt:
+                # 1. Default without AGENTS_LOCAL_ROOT ignores AGENTS_DATA_ROOT/local and fetches remote once
+                code, out, err = self.run_cli("resolve", "carbon", "--json", "--live")
+                self.assertEqual(code, 0, err)
+                data = json.loads(out)
+                self.assertEqual(data["source"], f"{agents_query.SOURCE}/{COMMIT}/local/targets.json")
+                self.assertTrue(data["live"]["verified"])  # credential came from AGENTS_DATA_ROOT/private/credentials.env
+                rt.assert_called_once()
+                self.assertEqual(tuple(rt.call_args.args[0]), ("local/targets.json", "local/api-routes.tsv"))
+
+                # 2. Second call within 300s hits cache without fetching remote again
+                code2, out2, err2 = self.run_cli("resolve", "carbon", "--json")
+                self.assertEqual(code2, 0, err2)
+                self.assertEqual(rt.call_count, 1)
+                self.assertIn("from cache", err2)
+                self.assertNotIn("STALE", err2)
+                self.assertEqual(json.loads(out2)["source"], f"{agents_query.SOURCE}/{COMMIT}/local/targets.json")
+
+                # 3. --refresh bypasses fresh 300s cache and fetches live origin/main
+                rt.return_value = (COMMIT_2, {"local/targets.json": remote_targets, "local/api-routes.tsv": remote_routes})
+                code3, out3, err3 = self.run_cli("resolve", "carbon", "--json", "--refresh")
+                self.assertEqual(code3, 0, err3)
+                self.assertEqual(rt.call_count, 2)
+                self.assertEqual(json.loads(out3)["source"], f"{agents_query.SOURCE}/{COMMIT_2}/local/targets.json")
+
+                # 4. Expired cache (> 300s) triggers refetch
+                cache_file = self.cache_dir / "targets.json"
+                rec = json.loads(cache_file.read_text(encoding="utf-8"))
+                rec["fetched_at"] = time.time() - 301
+                cache_file.write_text(json.dumps(rec), encoding="utf-8")
+                rt.return_value = (COMMIT_3, {"local/targets.json": remote_targets, "local/api-routes.tsv": remote_routes})
+                code4, out4, err4 = self.run_cli("resolve", "carbon", "--json")
+                self.assertEqual(code4, 0, err4)
+                self.assertEqual(rt.call_count, 3)
+                self.assertEqual(json.loads(out4)["source"], f"{agents_query.SOURCE}/{COMMIT_3}/local/targets.json")
+
+    def test_resolve_stale_cache_fallback_and_remote_without_cache_exits_2(self):
+        remote_targets = json.dumps(make_targets_json())
+        remote_routes = make_routes_tsv(self.origin)
+        os.environ.pop("AGENTS_LOCAL_ROOT", None)
+
+        # Remote error with no cache -> exit 2
+        with mock.patch.object(
+            agents_query,
+            "read_tables",
+            side_effect=subprocess.CalledProcessError(128, ["git", "fetch"], stderr="network down"),
+        ):
+            code, _, err = self.run_cli("resolve", "carbon", "--json")
+            self.assertEqual(code, 2)
+            self.assertIn("读取 GitHub 私有仓库失败", err)
+
+        # Seed cache then mark expired; remote error falls back to STALE cache
+        with mock.patch.object(
+            agents_query,
+            "read_tables",
+            return_value=(COMMIT, {"local/targets.json": remote_targets, "local/api-routes.tsv": remote_routes}),
+        ):
+            code, _, err = self.run_cli("resolve", "carbon", "--json")
+            self.assertEqual(code, 0, err)
+
+        cache_file = self.cache_dir / "targets.json"
+        rec = json.loads(cache_file.read_text(encoding="utf-8"))
+        rec["fetched_at"] = time.time() - 305
+        cache_file.write_text(json.dumps(rec), encoding="utf-8")
+
+        with mock.patch.object(
+            agents_query,
+            "read_tables",
+            side_effect=subprocess.TimeoutExpired(["git", "fetch"], 15),
+        ):
+            code, out, err = self.run_cli("resolve", "carbon", "--json")
+            self.assertEqual(code, 0, err)
+            self.assertIn("STALE cache", err)
+            self.assertEqual(json.loads(out)["source"], f"{agents_query.SOURCE}/{COMMIT}/local/targets.json")
+
+        # --refresh with a fresh cache also falls back to STALE cache if remote fails
+        rec["fetched_at"] = time.time() - 10
+        cache_file.write_text(json.dumps(rec), encoding="utf-8")
+        with mock.patch.object(
+            agents_query,
+            "read_tables",
+            side_effect=subprocess.CalledProcessError(128, ["git", "fetch"], stderr="boom"),
+        ):
+            code, out, err = self.run_cli("resolve", "carbon", "--json", "--refresh")
+            self.assertEqual(code, 0, err)
+            self.assertIn("STALE cache", err)
+            self.assertEqual(json.loads(out)["source"], f"{agents_query.SOURCE}/{COMMIT}/local/targets.json")
+
+    def test_resolve_supports_read_table_monkeypatch(self):
+        remote_targets = json.dumps(make_targets_json())
+        remote_routes = make_routes_tsv(self.origin)
+        os.environ.pop("AGENTS_LOCAL_ROOT", None)
 
         def fake_read(path, deadline=None):
             if path == "local/targets.json":
@@ -302,18 +417,35 @@ class ResolveAndShowTests(unittest.TestCase):
             raise AssertionError(path)
 
         with mock.patch.object(agents_query, "read_table", side_effect=fake_read) as rt:
-            code, out, err = self.run_cli("resolve", "carbon", "--json", "--source", "remote")
-        self.assertEqual(code, 0, err)
-        data = json.loads(out)
-        self.assertEqual(data["source"], f"{agents_query.SOURCE}/{COMMIT}/local/targets.json")
-        self.assertEqual(rt.call_count, 2)
-
-        # --source auto falls back to remote when local targets.json does not exist
-        (self.local / "targets.json").unlink()
-        with mock.patch.object(agents_query, "read_table", side_effect=fake_read):
             code, out, err = self.run_cli("resolve", "carbon", "--json")
         self.assertEqual(code, 0, err)
+        self.assertEqual(rt.call_count, 2)
         self.assertEqual(json.loads(out)["source"], f"{agents_query.SOURCE}/{COMMIT}/local/targets.json")
+
+    def test_resolve_source_remote_ignores_local_root_and_source_local_uses_data_root(self):
+        remote_targets = json.dumps(make_targets_json())
+        remote_routes = make_routes_tsv(self.origin)
+
+        # Even with AGENTS_LOCAL_ROOT set, --source remote ignores it and reads remote
+        with mock.patch.object(
+            agents_query,
+            "read_tables",
+            return_value=(COMMIT, {"local/targets.json": remote_targets, "local/api-routes.tsv": remote_routes}),
+        ):
+            code, out, err = self.run_cli("resolve", "carbon", "--json", "--source", "remote")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["source"], f"{agents_query.SOURCE}/{COMMIT}/local/targets.json")
+
+        # With AGENTS_LOCAL_ROOT unset, --source local reads <AGENTS_DATA_ROOT>/local strictly
+        data_root = self.root / "data"
+        (data_root / "local").mkdir(parents=True)
+        (data_root / "local" / "targets.json").write_text(remote_targets, encoding="utf-8")
+        (data_root / "local" / "api-routes.tsv").write_text(remote_routes, encoding="utf-8")
+        with mock.patch.dict(os.environ, {"AGENTS_DATA_ROOT": str(data_root)}):
+            os.environ.pop("AGENTS_LOCAL_ROOT", None)
+            code, out, err = self.run_cli("resolve", "carbon", "--json", "--source", "local")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["source"], str(data_root / "local" / "targets.json"))
 
     def test_resolve_unavailable_not_found_and_ambiguous_exit_1(self):
         code, out, err = self.run_cli("resolve", "old-carbon", "--json")
@@ -338,6 +470,17 @@ class ResolveAndShowTests(unittest.TestCase):
     def test_resolve_missing_local_exits_2(self):
         (self.local / "targets.json").unlink()
         code, _, err = self.run_cli("resolve", "carbon", "--source", "local")
+        self.assertEqual(code, 2)
+        self.assertIn("missing", err)
+
+        # When AGENTS_LOCAL_ROOT is set, default also reads local strictly with no remote fallback
+        code_def, _, err_def = self.run_cli("resolve", "carbon")
+        self.assertEqual(code_def, 2)
+        self.assertIn("missing", err_def)
+
+    def test_resolve_local_missing_routes_is_strict(self):
+        (self.local / "api-routes.tsv").unlink()
+        code, _, err = self.run_cli("resolve", "carbon")
         self.assertEqual(code, 2)
         self.assertIn("missing", err)
 

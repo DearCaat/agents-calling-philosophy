@@ -1,17 +1,18 @@
 """Route registry and credentials file location, shared by tool-call.py, llm-call.py and jev-call.py.
 
 Order for the route registry:
-1. local/api-routes.tsv under AGENTS_LOCAL_ROOT, or under the data root (AGENTS_DATA_ROOT,
-   CLAUDE_PLUGIN_DATA, PLUGIN_DATA, GROK_PLUGIN_DATA), or the plugin's references/local/.
-   Only a missing file moves on; an existing file that cannot be read or has no usable row is an
-   error, so a machine that pins its own endpoint never silently gets another one.
-2. otherwise local/api-routes.tsv in the private agents-local repository, read with agents-query.py
-   (SSH, then https; SSH gets at most half of the budget) within DISCOVERY_TIMEOUT seconds in total, and cached for CACHE_TTL seconds
-   under AGENTS_CACHE_DIR (default ~/.cache/agents) as one JSON record (commit, text, fetched_at).
-3. if the remote cannot be read or returns an unusable table (see usable()), the last valid cached copy.
-Whenever the registry does not come from a local file, route_rows() returns a note saying where it
-came from, and callers print it to stderr: a substituted source is never silent. route_rows()
-raises RuntimeError on failure; CLI callers turn it into their exit code, library callers keep it.
+1. If AGENTS_LOCAL_ROOT is set (non-empty), <AGENTS_LOCAL_ROOT>/api-routes.tsv is read strictly:
+   missing, dangling symlink, unreadable, or unusable raises RuntimeError with no fallback to remote.
+2. Otherwise local/api-routes.tsv in the private agents-local repository (origin/main), read with
+   agents-query.py (SSH, then https; SSH gets at most half of the budget) within DISCOVERY_TIMEOUT
+   seconds in total, and cached for CACHE_TTL seconds (300s) under AGENTS_CACHE_DIR
+   (default ~/.cache/agents) as one JSON record (commit, text, fetched_at).
+   AGENTS_DATA_ROOT/local/api-routes.tsv and references/local/api-routes.tsv are NOT used as
+   automatic route overrides.
+3. If the remote cannot be read or returns an unusable table (see usable()), the last valid cached copy.
+Whenever the registry does not come from an explicit AGENTS_LOCAL_ROOT override, route_rows() returns
+a note saying where it came from, and callers print it to stderr: a substituted source is never silent.
+route_rows() raises RuntimeError on failure; CLI callers turn it into their exit code, library callers keep it.
 
 Credentials file: AGENTS_CREDENTIALS_FILE; else <data root>/private/credentials.env; else
 ~/.config/agents/credentials.env, except that an install which only has <plugin dir>/private/
@@ -27,7 +28,7 @@ import subprocess
 import tempfile
 import time
 
-CACHE_TTL = 3600
+CACHE_TTL = 300
 ROUTES_PATH = 'local/api-routes.tsv'
 REPO = 'DearCaat/agents-local'
 
@@ -49,10 +50,18 @@ def data_root():
                  if os.environ.get(k)), '')
 
 
+def local_override_dir():
+    """Return explicit AGENTS_LOCAL_ROOT override path when set and non-empty, else None."""
+    value = os.environ.get('AGENTS_LOCAL_ROOT', '').strip()
+    return value or None
+
+
 def local_dir(skill_dir):
+    override = local_override_dir()
+    if override:
+        return override
     root = data_root()
-    return os.environ.get('AGENTS_LOCAL_ROOT') or (
-        os.path.join(root, 'local') if root else os.path.join(skill_dir, 'references', 'local'))
+    return os.path.join(root, 'local') if root else os.path.join(skill_dir, 'references', 'local')
 
 
 def credentials_file(plugin_dir):
@@ -118,9 +127,9 @@ def _read_cache(path):
     return rec, None
 
 
-def _write_cache(path, rec):
+def _write_cache(path, rec, prefix='.routes_'):
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix='.routes_')
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=prefix)
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as f:
             json.dump(rec, f)
@@ -156,31 +165,31 @@ def _remote_reason(e, timeout):
 
 
 def route_rows(script_dir):
-    """Return (rows, note). note is None when the registry came from the local file."""
-    skill_dir = os.path.dirname(script_dir)
-    path = os.path.join(local_dir(skill_dir), 'api-routes.tsv')
-    try:
-        with open(path, 'rb') as f:
-            text = f.read().decode('utf-8')
-    except FileNotFoundError:
-        if os.path.lexists(path):  # a dangling symlink is a configured override whose target is missing
-            raise RuntimeError('route registry is not readable: %s (link target missing)' % path)
-        text = None
-    except (OSError, UnicodeDecodeError) as e:
-        raise RuntimeError('route registry is not readable: %s (%s)' % (path, type(e).__name__))
-    if text is not None:
+    """Return (rows, note). note is None when the registry came from an explicit AGENTS_LOCAL_ROOT override."""
+    override = local_override_dir()
+    if override is not None:
+        path = os.path.join(override, 'api-routes.tsv')
+        try:
+            with open(path, 'rb') as f:
+                text = f.read().decode('utf-8')
+        except FileNotFoundError:
+            if os.path.lexists(path):  # a dangling symlink is a configured override whose target is missing
+                raise RuntimeError('route registry is not readable: %s (link target missing)' % path)
+            raise RuntimeError('route registry is missing: %s' % path)
+        except (OSError, UnicodeDecodeError) as e:
+            raise RuntimeError('route registry is not readable: %s (%s)' % (path, type(e).__name__))
         rows = parse(text)
         if not usable(rows):
             raise RuntimeError('route registry has no data row or a row without the 7 required columns: %s '
-                               '(fix it, or remove it to use the agents-local registry)' % path)
+                               '(fix it, or unset AGENTS_LOCAL_ROOT to use the agents-local registry)' % path)
         return rows, None
 
     cache = cache_path()
     now = time.time()
     rec, cache_problem = _read_cache(cache)
     if rec is not None and 0 <= now - rec['fetched_at'] < CACHE_TTL:
-        return parse(rec['text']), 'route registry from cache %s (agents-local@%s, %s; no %s)' % (
-            cache, rec['commit'][:7], _age_text(rec, now), path)
+        return parse(rec['text']), 'route registry from cache %s (agents-local@%s, %s)' % (
+            cache, rec['commit'][:7], _age_text(rec, now))
 
     problem = None
     try:
@@ -199,9 +208,9 @@ def route_rows(script_dir):
         except OSError as e:  # the fetched copy is still used; say that it was not kept
             where = 'not cached (%s: %s)' % (cache, type(e).__name__)
             replaced = '; bad cache left in place (%s)' % cache_problem if cache_problem else ''
-        return rows, 'route registry from agents-local@%s (no %s; %s%s)' % (commit[:7], path, where, replaced)
+        return rows, 'route registry from agents-local@%s (%s%s)' % (commit[:7], where, replaced)
     if rec is not None:
-        return parse(rec['text']), 'route registry from STALE cache %s (agents-local@%s, %s); %s; no %s' % (
-            cache, rec['commit'][:7], _age_text(rec, now), problem, path)
-    raise RuntimeError('route registry is not readable: no %s; %s%s' % (
-        path, problem, '; ' + cache_problem if cache_problem else ''))
+        return parse(rec['text']), 'route registry from STALE cache %s (agents-local@%s, %s); %s' % (
+            cache, rec['commit'][:7], _age_text(rec, now), problem)
+    raise RuntimeError('route registry is not readable: %s%s' % (
+        problem, '; ' + cache_problem if cache_problem else ''))

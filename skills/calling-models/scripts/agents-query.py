@@ -13,6 +13,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unicodedata
 import urllib.error
 import urllib.parse
@@ -84,10 +85,9 @@ def _run(args, *, timeout, env, check=True, encoding="utf-8"):
     return subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
 
 
-def read_table(path, deadline=None):
-    """Return (commit, text). deadline is a time.monotonic() value bounding all Git steps together;
+def read_tables(paths, deadline=None):
+    """Return (commit, {path: text}). deadline is a time.monotonic() value bounding all Git steps together;
     SSH may use at most half of what is left, so https still gets a chance when SSH hangs."""
-    import time
 
     def left(share=1.0):
         if deadline is None:
@@ -128,14 +128,26 @@ def read_table(path, deadline=None):
             _run(git + ["fetch", "--quiet", "--depth=1", "--no-tags", REMOTE_HTTPS, "refs/heads/main"],
                  env=env, timeout=left())
         commit = _run(git + ["rev-parse", "FETCH_HEAD"], env=env, timeout=left()).stdout.strip()
-        listed = _run(git + ["ls-tree", "--name-only", commit, "--", path], env=env, timeout=left()).stdout
-        if not listed.strip():
-            raise MissingFile(f"该提交里没有这个文件。\n{SOURCE}/{commit}/{path}")
-        try:
-            table = _run(git + ["show", f"{commit}:{path}"], env=env, timeout=left()).stdout
-        except subprocess.CalledProcessError:
-            raise RuntimeError(f"无法读取该提交中的文件。\n{SOURCE}/{commit}/{path}") from None
-    return commit, table
+        listed = _run(git + ["ls-tree", "--name-only", commit, "--", *paths], env=env, timeout=left()).stdout
+        listed_paths = {line.strip() for line in listed.splitlines() if line.strip()}
+        tables = {}
+        for path in paths:
+            if path not in listed_paths:
+                raise MissingFile(f"该提交里没有这个文件。\n{SOURCE}/{commit}/{path}")
+            try:
+                tables[path] = _run(git + ["show", f"{commit}:{path}"], env=env, timeout=left()).stdout
+            except subprocess.CalledProcessError:
+                raise RuntimeError(f"无法读取该提交中的文件。\n{SOURCE}/{commit}/{path}") from None
+    return commit, tables
+
+
+def read_table(path, deadline=None):
+    """Return (commit, text). See read_tables() for deadline and transport rules."""
+    commit, tables = read_tables([path], deadline=deadline)
+    return commit, tables[path]
+
+
+_ORIG_READ_TABLE = read_table
 
 
 def normalize(value):
@@ -222,36 +234,147 @@ def _parse_routes_text(routes_mod, text, source_label):
     return rows
 
 
-def load_targets_data(source="auto", local_root=None):
-    """Load (targets_data, route_rows, source_str) from local, remote, or auto."""
-    if source not in ("auto", "local", "remote"):
+def targets_cache_path(routes_mod=None):
+    if routes_mod is None:
+        routes_mod = _load_routes_module()
+    return Path(routes_mod.cache_path()).parent / "targets.json"
+
+
+def _read_targets_cache(routes_mod, path):
+    """Return (record, problem) for cached targets+routes; record is None when missing or invalid."""
+    try:
+        rec = json.loads(Path(path).read_bytes().decode("utf-8"))
+    except FileNotFoundError:
+        return None, None
+    except (OSError, ValueError, UnicodeDecodeError) as exc:
+        return None, f"cache {path} unreadable ({type(exc).__name__})"
+
+    ok = (
+        isinstance(rec, dict)
+        and isinstance(rec.get("commit"), str)
+        and routes_mod.COMMIT_RE.fullmatch(rec["commit"])
+        and isinstance(rec.get("targets_text"), str)
+        and isinstance(rec.get("routes_text"), str)
+        and isinstance(rec.get("fetched_at"), (int, float))
+        and not isinstance(rec["fetched_at"], bool)
+    )
+    if ok:
+        try:
+            ok = math.isfinite(float(rec["fetched_at"]))
+        except OverflowError:
+            ok = False
+    if ok:
+        try:
+            _parse_targets_json(rec["targets_text"], str(path))
+            _parse_routes_text(routes_mod, rec["routes_text"], str(path))
+        except RuntimeError:
+            ok = False
+    if not ok:
+        return None, f"cache {path} incomplete or invalid"
+    return rec, None
+
+
+def _fetch_remote_tables(deadline):
+    if read_table is _ORIG_READ_TABLE:
+        commit, tables = read_tables((TABLES["targets"], TABLES["routes"]), deadline=deadline)
+        return commit, tables[TABLES["targets"]], tables[TABLES["routes"]]
+    t_commit, targets_text = read_table(TABLES["targets"], deadline=deadline)
+    r_commit, routes_text = read_table(TABLES["routes"], deadline=deadline)
+    if r_commit != t_commit:
+        raise RuntimeError(
+            f"remote targets and routes came from different commits ({t_commit[:7]} vs {r_commit[:7]})"
+        )
+    return t_commit, targets_text, routes_text
+
+
+def _remote_failure_note(exc):
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return "remote agents-local timed out"
+    if isinstance(exc, subprocess.CalledProcessError):
+        return "remote agents-local unreadable"
+    if isinstance(exc, FileNotFoundError):
+        return "git not found"
+    return str(exc).splitlines()[0] if str(exc) else type(exc).__name__
+
+
+def _parse_remote_bundle(routes_mod, commit, targets_text, routes_text):
+    source_str = f"{SOURCE}/{commit}/{TABLES['targets']}"
+    targets_data = _parse_targets_json(targets_text, source_str)
+    route_rows = _parse_routes_text(routes_mod, routes_text, f"{SOURCE}/{commit}/{TABLES['routes']}")
+    return targets_data, route_rows, source_str
+
+
+def load_targets_data(source=None, local_root=None, refresh=False):
+    """Load (targets_data, route_rows, source_str) from local override or cached remote origin/main."""
+    if source not in (None, "local", "remote"):
         raise RuntimeError(f"unsupported source: {source}")
     routes_mod = _load_routes_module()
     script_dir = Path(__file__).resolve().parent
     skill_dir = script_dir.parent
-    local_dir = Path(local_root) if local_root is not None else Path(routes_mod.local_dir(str(skill_dir)))
-    targets_path = local_dir / "targets.json"
-    routes_path = local_dir / "api-routes.tsv"
+    override = routes_mod.local_override_dir()
+    use_local = source == "local" or (source is None and (local_root is not None or override is not None))
 
-    if source == "local" or (source == "auto" and os.path.lexists(targets_path)):
+    if use_local:
+        local_dir = Path(local_root) if local_root is not None else Path(routes_mod.local_dir(str(skill_dir)))
+        targets_path = local_dir / "targets.json"
+        routes_path = local_dir / "api-routes.tsv"
         targets_text = _read_local_file(targets_path, "targets.json")
         source_str = str(targets_path)
         targets_data = _parse_targets_json(targets_text, source_str)
-        if source == "local" or os.path.lexists(routes_path):
-            routes_text = _read_local_file(routes_path, "api-routes.tsv")
-            route_rows = _parse_routes_text(routes_mod, routes_text, str(routes_path))
-        else:
-            route_rows, note = routes_mod.route_rows(str(script_dir))
-            if note:
-                print(f"agents-query: {note}", file=sys.stderr)
+        routes_text = _read_local_file(routes_path, "api-routes.tsv")
+        route_rows = _parse_routes_text(routes_mod, routes_text, str(routes_path))
         return targets_data, route_rows, source_str
 
-    commit, targets_text = read_table(TABLES["targets"])
-    source_str = f"{SOURCE}/{commit}/{TABLES['targets']}"
-    targets_data = _parse_targets_json(targets_text, source_str)
-    routes_commit, routes_text = read_table(TABLES["routes"])
-    route_rows = _parse_routes_text(routes_mod, routes_text, f"{SOURCE}/{routes_commit}/{TABLES['routes']}")
-    return targets_data, route_rows, source_str
+    cache_file = targets_cache_path(routes_mod)
+    now = time.time()
+    rec, cache_problem = _read_targets_cache(routes_mod, cache_file)
+    if not refresh and rec is not None and 0 <= now - rec["fetched_at"] < routes_mod.CACHE_TTL:
+        commit = rec["commit"]
+        bundle = _parse_remote_bundle(routes_mod, commit, rec["targets_text"], rec["routes_text"])
+        print(
+            f"agents-query: target registry from cache {cache_file} "
+            f"(agents-local@{commit[:7]}, {routes_mod._age_text(rec, now)})",
+            file=sys.stderr,
+        )
+        return bundle
+
+    try:
+        commit, targets_text, routes_text = _fetch_remote_tables(
+            deadline=time.monotonic() + routes_mod.DISCOVERY_TIMEOUT
+        )
+        bundle = _parse_remote_bundle(routes_mod, commit, targets_text, routes_text)
+    except Exception as exc:
+        if rec is not None:
+            commit = rec["commit"]
+            bundle = _parse_remote_bundle(routes_mod, commit, rec["targets_text"], rec["routes_text"])
+            print(
+                f"agents-query: target registry from STALE cache {cache_file} "
+                f"(agents-local@{commit[:7]}, {routes_mod._age_text(rec, now)}); "
+                f"{_remote_failure_note(exc)}",
+                file=sys.stderr,
+            )
+            return bundle
+        if cache_problem:
+            if isinstance(exc, RuntimeError):
+                raise RuntimeError(f"{exc}; {cache_problem}") from None
+            print(f"agents-query: {cache_problem}", file=sys.stderr)
+        raise
+
+    record = {
+        "commit": commit,
+        "targets_text": targets_text,
+        "routes_text": routes_text,
+        "fetched_at": now,
+    }
+    try:
+        routes_mod._write_cache(str(cache_file), record, prefix=".targets_")
+    except OSError as exc:
+        print(
+            f"agents-query: target registry from agents-local@{commit[:7]} "
+            f"(not cached: {cache_file}: {type(exc).__name__})",
+            file=sys.stderr,
+        )
+    return bundle
 
 
 def resolve_credential_value(ref, plugin_dir=None):
@@ -439,11 +562,11 @@ def _verify_cpa_tool_live(resolved, timeout):
     return _compact_dict(live, keep_keys=("verified",))
 
 
-def resolve_target(name, *, source="auto", live=False, timeout=DEFAULT_LIVE_TIMEOUT, local_root=None):
+def resolve_target(name, *, source=None, live=False, refresh=False, timeout=DEFAULT_LIVE_TIMEOUT, local_root=None):
     """Resolve a target by id or alias and enrich it from api-routes.tsv."""
     if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
         raise RuntimeError("--timeout must be a positive finite number")
-    targets_data, route_rows, source_str = load_targets_data(source=source, local_root=local_root)
+    targets_data, route_rows, source_str = load_targets_data(source=source, local_root=local_root, refresh=refresh)
     query = normalize(name)
     matches = []
     for target in targets_data["targets"]:
@@ -514,6 +637,7 @@ def _run_resolve(args):
         args.name,
         source=args.source,
         live=args.live,
+        refresh=args.refresh,
         timeout=args.timeout,
     )
     status = result.get("status")
@@ -564,9 +688,14 @@ def main():
     resolve.add_argument("--live", action="store_true", help="verify cpa-tool targets against live /models")
     resolve.add_argument(
         "--source",
-        choices=("auto", "local", "remote"),
-        default="auto",
-        help="where to read targets.json and api-routes.tsv (default: auto)",
+        choices=("remote", "local"),
+        default=None,
+        help="where to read targets.json and api-routes.tsv (default: local if AGENTS_LOCAL_ROOT is set, else remote)",
+    )
+    resolve.add_argument(
+        "--refresh",
+        action="store_true",
+        help="bypass the 300s remote cache and fetch live origin/main",
     )
     resolve.add_argument(
         "--timeout",
