@@ -2,7 +2,10 @@
 """Query the current model entry table in the private agents-local repository."""
 
 import argparse
+import importlib.util
+import json
 import locale
+import math
 import os
 from pathlib import Path
 import re
@@ -11,6 +14,9 @@ import subprocess
 import sys
 import tempfile
 import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
 
 
 REMOTE = "git@github.com:DearCaat/agents-local.git"
@@ -20,7 +26,10 @@ TABLES = {
     "entries": "local/entries.md",
     "routes": "local/api-routes.tsv",
     "harnesses": "local/harnesses.md",
+    "gateway": "local/gateway.md",
+    "targets": "local/targets.json",
 }
+DEFAULT_LIVE_TIMEOUT = 5.0
 
 
 class MissingFile(RuntimeError):
@@ -172,6 +181,376 @@ def matching_pending_notes(table, query):
             yield number, detail.strip()
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _load_routes_module():
+    path = Path(__file__).resolve().with_name("routes.py")
+    spec = importlib.util.spec_from_file_location("agents_routes", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _read_local_file(path, label):
+    try:
+        return Path(path).read_bytes().decode("utf-8")
+    except FileNotFoundError:
+        if os.path.lexists(path):
+            raise RuntimeError(f"{label} is not readable: {path} (link target missing)") from None
+        raise RuntimeError(f"{label} is missing: {path}") from None
+    except (OSError, UnicodeDecodeError) as exc:
+        raise RuntimeError(f"{label} is not readable: {path} ({type(exc).__name__})") from None
+
+
+def _parse_targets_json(text, source_label):
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        raise RuntimeError(f"invalid targets.json ({source_label}): {exc}") from None
+    if not isinstance(data, dict) or not isinstance(data.get("targets"), list):
+        raise RuntimeError(f"invalid targets.json ({source_label}): missing targets list")
+    return data
+
+
+def _parse_routes_text(routes_mod, text, source_label):
+    rows = routes_mod.parse(text)
+    if not routes_mod.usable(rows):
+        raise RuntimeError(f"route registry is not usable: {source_label}")
+    return rows
+
+
+def load_targets_data(source="auto", local_root=None):
+    """Load (targets_data, route_rows, source_str) from local, remote, or auto."""
+    if source not in ("auto", "local", "remote"):
+        raise RuntimeError(f"unsupported source: {source}")
+    routes_mod = _load_routes_module()
+    script_dir = Path(__file__).resolve().parent
+    skill_dir = script_dir.parent
+    local_dir = Path(local_root) if local_root is not None else Path(routes_mod.local_dir(str(skill_dir)))
+    targets_path = local_dir / "targets.json"
+    routes_path = local_dir / "api-routes.tsv"
+
+    if source == "local" or (source == "auto" and os.path.lexists(targets_path)):
+        targets_text = _read_local_file(targets_path, "targets.json")
+        source_str = str(targets_path)
+        targets_data = _parse_targets_json(targets_text, source_str)
+        if source == "local" or os.path.lexists(routes_path):
+            routes_text = _read_local_file(routes_path, "api-routes.tsv")
+            route_rows = _parse_routes_text(routes_mod, routes_text, str(routes_path))
+        else:
+            route_rows, note = routes_mod.route_rows(str(script_dir))
+            if note:
+                print(f"agents-query: {note}", file=sys.stderr)
+        return targets_data, route_rows, source_str
+
+    commit, targets_text = read_table(TABLES["targets"])
+    source_str = f"{SOURCE}/{commit}/{TABLES['targets']}"
+    targets_data = _parse_targets_json(targets_text, source_str)
+    routes_commit, routes_text = read_table(TABLES["routes"])
+    route_rows = _parse_routes_text(routes_mod, routes_text, f"{SOURCE}/{routes_commit}/{TABLES['routes']}")
+    return targets_data, route_rows, source_str
+
+
+def resolve_credential_value(ref, plugin_dir=None):
+    """Resolve a credential_ref cleanly without failing or printing secrets."""
+    if not isinstance(ref, str):
+        return None
+    ref = ref.strip()
+    if not ref or ref in ("-", "host-managed", "managed-session") or any(ch.isspace() for ch in ref):
+        return None
+    if ref.startswith("file:"):
+        path = os.path.expanduser(os.path.expandvars(ref[len("file:"):]))
+        try:
+            value = Path(path).read_text(encoding="utf-8").strip()
+        except OSError:
+            return None
+        return value or None
+
+    name = ref[len("env:"):] if ref.startswith("env:") else ref
+    env_val = os.environ.get(name, "").strip()
+    if env_val:
+        return env_val
+
+    routes_mod = _load_routes_module()
+    if plugin_dir is None:
+        plugin_dir = Path(__file__).resolve().parents[3]
+    creds_path = routes_mod.credentials_file(str(plugin_dir))
+    try:
+        with open(creds_path, encoding="utf-8") as handle:
+            for line in handle:
+                match = re.match(r"\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$", line)
+                if match and match.group(1) == name:
+                    value = match.group(2).strip()
+                    if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+                        value = value[1:-1]
+                    if value:
+                        return value
+    except OSError:
+        return None
+    return None
+
+
+def redact_token(text, token):
+    if token and isinstance(text, str):
+        return text.replace(token, "[REDACTED]")
+    return text
+
+
+def fetch_live_json(url, *, token=None, user_agent=None, timeout=DEFAULT_LIVE_TIMEOUT):
+    """GET JSON bypassing ambient proxies and redirects; returns (status, data, error)."""
+    headers = {"Accept": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    if user_agent:
+        headers["User-Agent"] = user_agent
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            status = resp.getcode()
+            raw = resp.read()
+    except urllib.error.HTTPError as exc:
+        status = exc.code
+        try:
+            raw = exc.read()
+        except OSError:
+            raw = b""
+        finally:
+            exc.close()
+        detail = raw.decode("utf-8", "replace").strip()
+        try:
+            parsed = json.loads(detail)
+            if isinstance(parsed, dict):
+                detail = json.dumps(
+                    parsed.get("error") or parsed.get("message") or parsed.get("detail") or parsed,
+                    ensure_ascii=False,
+                )
+        except ValueError:
+            pass
+        msg = f"HTTP {status}" + (f": {detail}" if detail else "")
+        return status, None, redact_token(msg, token)[:600]
+    except urllib.error.URLError as exc:
+        return None, None, redact_token(str(exc.reason), token)[:600]
+    except OSError as exc:
+        return None, None, redact_token(str(exc), token)[:600]
+
+    text = raw.decode("utf-8", "replace")
+    try:
+        return status, json.loads(text), None
+    except ValueError as exc:
+        return status, None, redact_token(f"invalid JSON: {exc}", token)[:600]
+
+
+def extract_models_list(payload):
+    if isinstance(payload, list):
+        return payload
+    if isinstance(payload, dict):
+        if isinstance(payload.get("data"), list):
+            return payload["data"]
+        if isinstance(payload.get("models"), list):
+            return payload["models"]
+    return None
+
+
+def compare_tool_model(target, live_models):
+    """Compare target capabilities against live /models records -> (verified, mismatches, error)."""
+    model_id = target.get("model")
+    if not model_id:
+        return True, [], None
+    rec = None
+    for item in live_models:
+        if item == model_id:
+            rec = item
+            break
+        if isinstance(item, dict) and item.get("id") == model_id:
+            rec = item
+            break
+    if rec is None:
+        return False, [], f"model {model_id!r} not found in live /models"
+    if not isinstance(rec, dict):
+        return True, [], None
+
+    mismatches = []
+    checks = (
+        ("allowed_modes", "modes", True),
+        ("allowed_efforts", "efforts", True),
+        ("default_effort", "default_effort", False),
+        ("timeout_s", "timeout_s", False),
+    )
+    for target_key, live_key, is_list in checks:
+        if target.get(target_key) is None:
+            continue
+        expected = target[target_key]
+        actual = rec.get(live_key)
+        if is_list:
+            if not isinstance(actual, list) or sorted(map(str, expected)) != sorted(map(str, actual)):
+                mismatches.append(f"{target_key}: target={expected} live={actual}")
+        elif actual != expected:
+            mismatches.append(f"{target_key}: target={expected!r} live={actual!r}")
+    return len(mismatches) == 0, mismatches, None
+
+
+def _compact_dict(data, keep_keys=("id", "kind", "state", "ask_first", "source")):
+    out = {}
+    for key, value in data.items():
+        if isinstance(value, dict):
+            nested = _compact_dict(value, keep_keys=())
+            if nested or key in keep_keys:
+                out[key] = nested
+            continue
+        if key in keep_keys or value not in (None, "", [], {}):
+            out[key] = value
+    return out
+
+
+def _routes_index(route_rows):
+    index = {}
+    for row in route_rows:
+        if not row or row[0] == "api_id":
+            continue
+        index.setdefault(row[0], row)
+    return index
+
+
+def _verify_cpa_tool_live(resolved, timeout):
+    tool_base = resolved.get("tool_base_url")
+    if resolved.get("kind") != "cpa-tool" or not tool_base:
+        return None
+    token = resolve_credential_value(resolved.get("credential_ref"))
+    status, payload, error = fetch_live_json(f"{tool_base}/models", token=token, timeout=timeout)
+    if error is not None:
+        return {"verified": False, "error": error}
+    models = extract_models_list(payload)
+    if models is None:
+        return {"verified": False, "error": "live /models response missing models list"}
+    verified, mismatches, cmp_error = compare_tool_model(resolved, models)
+    live = {"verified": verified}
+    if resolved.get("model"):
+        live["model"] = resolved["model"]
+    else:
+        live["models_count"] = len(models)
+    if mismatches:
+        live["mismatches"] = mismatches
+    if cmp_error:
+        live["error"] = cmp_error
+    return _compact_dict(live, keep_keys=("verified",))
+
+
+def resolve_target(name, *, source="auto", live=False, timeout=DEFAULT_LIVE_TIMEOUT, local_root=None):
+    """Resolve a target by id or alias and enrich it from api-routes.tsv."""
+    if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
+        raise RuntimeError("--timeout must be a positive finite number")
+    targets_data, route_rows, source_str = load_targets_data(source=source, local_root=local_root)
+    query = normalize(name)
+    matches = []
+    for target in targets_data["targets"]:
+        if not isinstance(target, dict):
+            continue
+        candidates = set()
+        if isinstance(target.get("id"), str) and target["id"].strip():
+            candidates.add(normalize(target["id"]))
+        for alias in target.get("aliases") or []:
+            if isinstance(alias, str) and alias.strip():
+                candidates.add(normalize(alias))
+        if query in candidates:
+            matches.append(target)
+
+    if not matches:
+        return {"status": "not_found", "source": source_str}
+    if len(matches) > 1:
+        return {
+            "status": "ambiguous",
+            "matches": [m.get("id", "") for m in matches],
+            "source": source_str,
+        }
+
+    target = matches[0]
+    resolved = dict(target)
+    resolved["ask_first"] = bool(target.get("ask_first", False))
+    route = _routes_index(route_rows).get(target.get("api_id"))
+    if route and len(route) >= 7:
+        base_url = route[1].strip()
+        wire = route[2].strip()
+        cred_ref = route[3].strip()
+        auth_scheme = route[5].strip()
+        route_state = route[6].strip()
+        if base_url and base_url != "-":
+            resolved["base_url"] = base_url
+            if target.get("kind") == "cpa-tool" and target.get("tool"):
+                resolved["tool_base_url"] = f"{base_url.rstrip('/')}/{target['tool']}"
+        if wire and wire != "-":
+            resolved["wire_protocol"] = wire
+        if cred_ref and cred_ref != "-":
+            resolved["credential_ref"] = cred_ref
+        if auth_scheme and auth_scheme != "-":
+            resolved["auth_scheme"] = auth_scheme
+        if route_state and route_state != "-":
+            resolved["route_state"] = route_state
+
+    resolved["source"] = source_str
+    if live:
+        live_info = _verify_cpa_tool_live(resolved, timeout)
+        if live_info is not None:
+            resolved["live"] = live_info
+    return _compact_dict(resolved)
+
+
+def _format_resolved_text(resolved):
+    lines = []
+    for key, value in resolved.items():
+        if isinstance(value, (list, dict, bool)):
+            formatted = json.dumps(value, ensure_ascii=False)
+        else:
+            formatted = str(value)
+        lines.append(f"{key}  {formatted}")
+    return "\n".join(lines)
+
+
+def _run_resolve(args):
+    result = resolve_target(
+        args.name,
+        source=args.source,
+        live=args.live,
+        timeout=args.timeout,
+    )
+    status = result.get("status")
+    if status == "not_found":
+        print(f"未找到目标：{args.name}\n{result['source']}", file=sys.stderr)
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False))
+        return 1
+    if status == "ambiguous":
+        print(
+            f"名称对应多个目标：{', '.join(result['matches'])}\n{result['source']}",
+            file=sys.stderr,
+        )
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False))
+        return 1
+
+    if result.get("state") != "available":
+        reason = result.get("reason") or f"state={result.get('state')}"
+        replacement = result.get("replacement")
+        msg = f"目标不可用 ({result.get('state')}): {reason}"
+        if replacement:
+            msg += f" -> replacement={replacement}"
+        print(msg, file=sys.stderr)
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False))
+        else:
+            print(_format_resolved_text(result))
+        return 1
+
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        print(_format_resolved_text(result))
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -179,10 +558,29 @@ def main():
     ask.add_argument("name")
     show = commands.add_parser("show", help="read a reference table")
     show.add_argument("table", choices=TABLES)
+    resolve = commands.add_parser("resolve", help="resolve a target from targets.json and api-routes.tsv")
+    resolve.add_argument("name")
+    resolve.add_argument("--json", action="store_true", help="emit compact JSON to stdout")
+    resolve.add_argument("--live", action="store_true", help="verify cpa-tool targets against live /models")
+    resolve.add_argument(
+        "--source",
+        choices=("auto", "local", "remote"),
+        default="auto",
+        help="where to read targets.json and api-routes.tsv (default: auto)",
+    )
+    resolve.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_LIVE_TIMEOUT,
+        help=f"HTTP timeout in seconds for --live (default: {DEFAULT_LIVE_TIMEOUT})",
+    )
     args = parser.parse_args()
 
-    path = TABLES["entries" if args.command == "ask" else args.table]
     try:
+        if args.command == "resolve":
+            return _run_resolve(args)
+
+        path = TABLES["entries" if args.command == "ask" else args.table]
         commit, table = read_table(path)
         source = f"{SOURCE}/{commit}/{path}"
         if args.command == "show":

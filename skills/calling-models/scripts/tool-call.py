@@ -5,7 +5,7 @@
   tool-call.py [--api tool] <tool> --schema | --health | --list-models
   tool-call.py [--api tool] --list                                    enabled tools (GET /tool/)
 
-Tools (jev, vela, mineru, oxr) are modules in tools/; this file holds no tool-specific fields
+Tools (jev, vela, mineru, oxr, gemini) are modules in tools/; this file holds no tool-specific fields
 or rules. An input line is one JSON object with an "id" and the tool's own fields. Results
 are appended to --out as each item finishes; on rerun, ids that already have ok=true there
 are skipped. The route comes from --api in local/api-routes.tsv (wire cpa-tool); without a local copy it is
@@ -552,7 +552,8 @@ def main(argv=None):
         if args.schema:
             return read_only(client, '/%s/schema' % args.tool)
         if args.health:
-            return read_only(client, '/%s/health' % args.tool)
+            health_path = getattr(module, 'HEALTH_PATH', 'health')
+            return read_only(client, '/%s/%s' % (args.tool, health_path.lstrip('/')))
         if args.list_models:
             return read_only(client, '/%s/models' % args.tool)
         return batch(module, args, client)
